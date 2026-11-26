@@ -25,6 +25,7 @@
 #include <ccache/util/file.hpp>
 #include <ccache/util/filesystem.hpp>
 #include <ccache/util/format.hpp>
+#include <ccache/util/path.hpp>
 #include <ccache/util/wincompat.hpp>
 
 #include <fcntl.h>
@@ -52,6 +53,21 @@ ResultExtractor::on_embedded_file(uint8_t /*file_number*/,
                                   result::FileType file_type,
                                   std::span<const uint8_t> data)
 {
+  if (file_type == result::FileType::swig_outputs) {
+    // Keep the base names but avoid clashes between files in different
+    // directories by prefixing them with a sequence number.
+    size_t n = 0;
+    result::visit_swig_outputs(data, [&](auto path, auto content) {
+      const auto dest_path = m_output_directory
+                             / FMT("ccache-result.swig_outputs.{}.{}",
+                                   n++,
+                                   util::pstr(fs::path(path).filename()).str());
+      util::throw_on_error<Error>(util::write_file(dest_path, content),
+                                  FMT("Failed to write to {}: ", dest_path));
+    });
+    return;
+  }
+
   std::string suffix = result::file_type_to_string(file_type);
   if (suffix == result::k_unknown_file_type) {
     suffix =

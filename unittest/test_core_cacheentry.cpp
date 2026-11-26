@@ -20,12 +20,17 @@
 
 #include <ccache/config.hpp>
 #include <ccache/core/cacheentry.hpp>
+#include <ccache/core/exceptions.hpp>
 #include <ccache/core/result.hpp>
 #include <ccache/core/types.hpp>
 #include <ccache/util/file.hpp>
 #include <ccache/util/string.hpp>
 
 #include <doctest/doctest.h>
+
+#include <string>
+#include <utility>
+#include <vector>
 
 TEST_CASE("Serialize result files through a sink")
 {
@@ -79,4 +84,33 @@ TEST_CASE("Serialize result files through a sink")
   const core::CacheEntry non_streaming_entry(non_streaming);
   CHECK_NOTHROW(non_streaming_entry.verify_checksum());
   CHECK(util::Bytes(non_streaming_entry.payload()) == expected);
+}
+
+TEST_CASE("SWIG outputs round trip")
+{
+  std::vector<core::result::SwigOutput> outputs;
+  outputs.push_back({"out/example.py", util::Bytes(util::to_span("py"))});
+  outputs.push_back({"out/Empty.cs", util::Bytes()});
+  outputs.push_back({"/abs/dir with space/Point.cs",
+                     util::Bytes(util::to_span(std::string(300, 'x')))});
+
+  const auto data = core::result::serialize_swig_outputs(outputs);
+
+  std::vector<std::pair<std::string, std::string>> visited;
+  core::result::visit_swig_outputs(data, [&](auto path, auto content) {
+    visited.emplace_back(std::string(path),
+                         std::string(util::to_string_view(content)));
+  });
+  REQUIRE(visited.size() == 3);
+  CHECK(visited[0].first == "out/example.py");
+  CHECK(visited[0].second == "py");
+  CHECK(visited[1].first == "out/Empty.cs");
+  CHECK(visited[1].second.empty());
+  CHECK(visited[2].first == "/abs/dir with space/Point.cs");
+  CHECK(visited[2].second == std::string(300, 'x'));
+
+  util::Bytes truncated(data.begin(), data.end() - 1);
+  CHECK_THROWS_AS(
+    core::result::visit_swig_outputs(truncated, [](auto, auto) {}),
+    core::Error);
 }

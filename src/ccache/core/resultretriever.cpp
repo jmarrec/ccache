@@ -75,6 +75,14 @@ ResultRetriever::on_embedded_file(uint8_t file_number,
       STDOUT_FILENO);
   } else if (file_type == FileType::stderr_output) {
     core::send_to_console(m_ctx, util::to_string_view(data), STDERR_FILENO);
+  } else if (file_type == FileType::swig_outputs) {
+    result::visit_swig_outputs(data, [](auto path, auto content) {
+      const fs::path dest_path(path);
+      LOG("Writing to {}", dest_path);
+      util::throw_on_error<WriteError>(
+        util::write_file(dest_path, content),
+        FMT("Failed to write to {}: ", dest_path));
+    });
   } else {
     const auto dest_path = get_dest_path(file_type);
     if (dest_path.empty()) {
@@ -214,6 +222,10 @@ ResultRetriever::get_dest_path(FileType file_type) const
 
   case FileType::sarif:
     return m_ctx.args_info.output_sarif;
+
+  case FileType::swig_outputs:
+    // Handled in on_embedded_file since the entry holds several files.
+    break;
   }
 
   return {};

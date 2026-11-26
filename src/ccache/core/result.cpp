@@ -161,6 +161,9 @@ file_type_to_string(FileType type)
   case FileType::source_dependencies:
     return ".sourcedeps.json";
 
+  case FileType::swig_outputs:
+    return "<swig_outputs>";
+
   case FileType::sarif:
     return ".sarif";
   }
@@ -181,6 +184,54 @@ fs::path
 gcno_file_in_unmangled_form(const Context& ctx)
 {
   return util::with_extension(ctx.args_info.output_obj, ".gcno");
+}
+
+util::Bytes
+serialize_swig_outputs(const std::vector<SwigOutput>& outputs)
+{
+  util::Bytes data;
+  for (const auto& output : outputs) {
+    data.insert(data.end(), output.path.data(), output.path.size());
+    data.push_back(0);
+    uint64_t size = output.content.size();
+    for (int i = 0; i < 8; ++i) {
+      data.push_back(static_cast<uint8_t>(size & 0xff));
+      size >>= 8;
+    }
+    data.insert(data.end(), output.content.begin(), output.content.end());
+  }
+  return data;
+}
+
+void
+visit_swig_outputs(
+  std::span<const uint8_t> data,
+  const std::function<void(std::string_view path,
+                           std::span<const uint8_t> content)>& visitor)
+{
+  while (!data.empty()) {
+    const auto nul = std::find(data.begin(), data.end(), uint8_t{0});
+    if (nul == data.begin() || nul == data.end()) {
+      throw Error("Malformed SWIG outputs entry: bad path");
+    }
+    const auto path_length = static_cast<size_t>(nul - data.begin());
+    const std::string_view path(reinterpret_cast<const char*>(data.data()),
+                                path_length);
+    data = data.subspan(path_length + 1);
+    if (data.size() < 8) {
+      throw Error("Malformed SWIG outputs entry: bad size");
+    }
+    uint64_t size = 0;
+    for (int i = 7; i >= 0; --i) {
+      size = (size << 8) | data[static_cast<size_t>(i)];
+    }
+    data = data.subspan(8);
+    if (size > data.size()) {
+      throw Error("Malformed SWIG outputs entry: truncated content");
+    }
+    visitor(path, data.subspan(0, static_cast<size_t>(size)));
+    data = data.subspan(static_cast<size_t>(size));
+  }
 }
 
 Deserializer::Deserializer(std::span<const uint8_t> data)
