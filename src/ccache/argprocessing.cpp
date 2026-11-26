@@ -1781,12 +1781,114 @@ get_default_pch_file_extension(const Config& config)
   return config.is_compiler_group_msvc() ? ".pch" : ".gch";
 }
 
+// SWIG (https://www.swig.org) takes its input file last and has options that
+// look like GCC options but mean something else (e.g. "-c++" and "-oh FILE"),
+// so its arguments are processed separately. SWIG can write any number of
+// output files besides the -o one (e.g. one file per class for C# and Java);
+// those are found with the CCACHE_OUTFILES protocol, see to_cache().
+tl::expected<ProcessArgsResult, Statistic>
+process_swig_args(Context& ctx)
+{
+  ArgsInfo& args_info = ctx.args_info;
+  args_info = {};
+  ArgumentProcessingState state;
+  const util::Args& args = ctx.orig_args;
+
+  state.add_common_arg(args[0]); // SWIG
+
+  if (args.size() < 2) {
+    LOG("No input file found");
+    return tl::unexpected(Statistic::no_input_file);
+  }
+
+  // The last argument is the input file. Everything before it is an option or
+  // an option value.
+  for (size_t i = 1; i + 1 < args.size(); ++i) {
+    const std::string& arg = args[i];
+
+    if (arg == "-E") {
+      return tl::unexpected(Statistic::called_for_preprocessing);
+    }
+
+    // Options that change what SWIG reads or writes in ways not supported here.
+    if (arg.starts_with("-M") || arg == "-nopreprocess" || arg == "-co"
+        || arg.starts_with("-debug-") || arg == "-external-runtime"
+        || arg == "-version" || arg == "-swiglib" || arg == "-help") {
+      LOG("SWIG option {} is unsupported", arg);
+      return tl::unexpected(Statistic::unsupported_compiler_option);
+    }
+
+    if (arg == "-o") {
+      if (i + 2 >= args.size()) {
+        LOG("Missing argument to -o");
+        return tl::unexpected(Statistic::bad_compiler_arguments);
+      }
+      args_info.output_obj = args[i + 1];
+      ++i;
+      continue;
+    }
+
+    // Rewrite paths to be relative to increase the hit rate, like for -I with
+    // C/C++ compilers.
+    if (arg.starts_with("-I") && arg.length() > 2) {
+      state.add_common_arg(
+        FMT("-I{}", core::make_relative_path(ctx, arg.substr(2))));
+      continue;
+    }
+    if ((arg == "-outdir" || arg == "-oh") && i + 2 < args.size()) {
+      state.add_common_arg(arg);
+      state.add_common_arg(core::make_relative_path(ctx, args[i + 1]));
+      ++i;
+      continue;
+    }
+
+    state.add_common_arg(arg);
+  }
+
+  const std::string& input = args[args.size() - 1];
+  if (!DirEntry(input).is_regular_file()) {
+    LOG("Last argument {} is not a SWIG input file", input);
+    return tl::unexpected(Statistic::no_input_file);
+  }
+  args_info.orig_input_file = input;
+  args_info.input_file = core::make_relative_path(ctx, input);
+
+  if (args_info.output_obj.empty()) {
+    // SWIG's default output name depends on several options, so require -o.
+    LOG("SWIG invoked without -o");
+    return tl::unexpected(Statistic::unsupported_compiler_option);
+  }
+  args_info.orig_output_obj = args_info.output_obj;
+  args_info.output_obj = core::make_relative_path(ctx, args_info.output_obj);
+
+  // The -o file name is part of the generated code (e.g. the name of the
+  // director header the wrapper includes), so hash it.
+  state.add_extra_args_to_hash("-o");
+  state.add_extra_args_to_hash(args_info.output_obj);
+
+  fs::path output_dir = args_info.output_obj.parent_path();
+  if (!output_dir.empty() && !fs::is_directory(output_dir)) {
+    LOG("Directory does not exist: {}", output_dir);
+    return tl::unexpected(Statistic::bad_output_file);
+  }
+
+  args_info.actual_language = "swig";
+  args_info.preprocess_input_file = true;
+  ctx.config.set_depend_mode(false);
+
+  return state.to_result();
+}
+
 } // namespace
 
 tl::expected<ProcessArgsResult, core::Statistic>
 process_args(Context& ctx)
 {
   ASSERT(!ctx.orig_args.empty());
+
+  if (ctx.config.compiler_type() == CompilerType::swig) {
+    return process_swig_args(ctx);
+  }
 
   ArgsInfo& args_info = ctx.args_info;
   Config& config = ctx.config;
