@@ -100,6 +100,7 @@ const struct
   {"assembler-with-cpp",       {.preprocessed = false}},
   {"assembler",                {.preprocessed = true} },
   {"ir",                       {.preprocessed = true} }, // Clang ThinLTO
+  {"swig",                     {.preprocessed = false}}, // SWIG interface file
   {nullptr,                    {}                     },
 };
 

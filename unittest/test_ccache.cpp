@@ -200,6 +200,9 @@ TEST_CASE("guess_compiler")
     CHECK(guess_compiler("/test/prefix/qcc") == CompilerType::qcc);
     CHECK(guess_compiler("/test/prefix/q++") == CompilerType::qcc);
 
+    CHECK(guess_compiler("/test/prefix/swig") == CompilerType::swig);
+    CHECK(guess_compiler("/test/prefix/swig4.0") == CompilerType::swig);
+
     CHECK(guess_compiler("/test/prefix/x") == CompilerType::other);
     CHECK(guess_compiler("/test/prefix/cc") == CompilerType::other);
     CHECK(guess_compiler("/test/prefix/c++") == CompilerType::other);

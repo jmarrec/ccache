@@ -347,6 +347,8 @@ do_guess_compiler(const fs::path& path)
     return CompilerType::icx_cl;
   } else if (name == "cl") {
     return CompilerType::msvc;
+  } else if (name.find("swig") != std::string_view::npos) {
+    return CompilerType::swig;
   } else {
     return CompilerType::other;
   }
