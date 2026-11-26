@@ -558,10 +558,65 @@ contains_incbin_directive(std::string_view data)
   return false;
 }
 
+// SWIG's preprocessed output (swig -E) marks each included file like this,
+// with backslashes doubled on Windows:
+//
+//   %includefile "path" %beginfile
+//   %importfile(option="value") "path" %beginfile
+static tl::expected<void, Failure>
+do_process_swig_preprocessed_data(Context& ctx,
+                                  Hash& hash,
+                                  std::string_view data)
+{
+  static constexpr std::string_view begin_marker = "\" %beginfile";
+  size_t pending = 0; // Start of data not hashed yet.
+  size_t pos = 0;
+  while ((pos = data.find(begin_marker, pos)) != std::string_view::npos) {
+    const size_t path_end = pos;
+    pos += begin_marker.length();
+
+    const size_t line_start = data.rfind('\n', path_end);
+    const size_t directive_pos =
+      line_start == std::string_view::npos ? 0 : line_start + 1;
+    const auto line = data.substr(directive_pos, path_end - directive_pos);
+    const size_t directive =
+      std::min(line.find("%includefile"), line.find("%importfile"));
+    const size_t path_start = line.rfind('"');
+    if (directive == std::string_view::npos || path_start == 0
+        || path_start == std::string_view::npos || path_start < directive) {
+      continue;
+    }
+
+    std::string inc_path_str(line.substr(path_start + 1));
+#ifdef _WIN32
+    inc_path_str = util::replace_all(inc_path_str, "\\\\", "\\");
+#endif
+    fs::path inc_path = inc_path_str;
+    if (!ctx.config.base_dirs().empty()) {
+      inc_path = core::make_relative_path(ctx, inc_path);
+    }
+
+    // Hash everything up to the path, then the (possibly relative) path.
+    const size_t abs_path_start = directive_pos + path_start + 1;
+    hash.hash(data.substr(pending, abs_path_start - pending));
+    hash.hash(inc_path);
+    pending = path_end;
+
+    TRY(remember_include_file(ctx, inc_path, hash, false, nullptr));
+  }
+  hash.hash(data.substr(pending));
+  return {};
+}
+
 static tl::expected<void, Failure>
 do_process_preprocessed_data(Context& ctx, Hash& hash, util::Bytes&& data)
 {
   ASSERT(!data.empty());
+
+  if (ctx.config.compiler_type() == CompilerType::swig) {
+    return do_process_swig_preprocessed_data(
+      ctx, hash, util::to_string_view(data));
+  }
 
   std::unordered_map<std::string, fs::path> relative_inc_path_cache;
 
@@ -1068,7 +1123,8 @@ find_coverage_file(const Context& ctx)
 write_result(Context& ctx,
              const Hash::Digest& result_key,
              const util::Bytes& stdout_data,
-             const util::Bytes& stderr_data)
+             const util::Bytes& stderr_data,
+             const util::Bytes& swig_outputs_data)
 {
   core::result::Serializer serializer(ctx.config);
 
@@ -1166,6 +1222,10 @@ write_result(Context& ctx,
                               ctx.args_info.output_sarif)) {
     LOG("Sarif file {} missing", ctx.args_info.output_sarif);
     return false;
+  }
+  if (!swig_outputs_data.empty()) {
+    serializer.add_data(core::result::FileType::swig_outputs,
+                        swig_outputs_data);
   }
 
   core::CacheEntry::Header header(ctx.config, core::CacheEntryType::result);
@@ -1304,6 +1364,44 @@ source_file_is_too_new(const Context& ctx, const fs::path& path)
   return false;
 }
 
+// Read the files listed by SWIG in the CCACHE_OUTFILES file, except the -o
+// output which is stored as the object file.
+static tl::expected<util::Bytes, Failure>
+read_swig_outputs(const Context& ctx, const fs::path& outfiles_path)
+{
+  const auto outfiles = util::read_file<std::string>(outfiles_path);
+  if (!outfiles || outfiles->empty()) {
+    // SWIG has written the list since version 1.3.37, and it always contains
+    // the -o file.
+    LOG("SWIG did not list its output files in {}", outfiles_path);
+    return tl::unexpected(Statistic::compiler_produced_no_output);
+  }
+
+  std::vector<core::result::SwigOutput> outputs;
+  for (auto line : util::Tokenizer(*outfiles, "\n")) {
+    if (line.ends_with('\r')) {
+      line.remove_suffix(1);
+    }
+    if (line.empty()) {
+      continue;
+    }
+    const fs::path path = core::make_relative_path(ctx, line);
+    std::error_code ec;
+    if (path == ctx.args_info.output_obj
+        || std::filesystem::equivalent(path, ctx.args_info.output_obj, ec)) {
+      continue;
+    }
+    auto content = util::read_file<util::Bytes>(path);
+    if (!content) {
+      LOG("Failed to read SWIG output file {}: {}", path, content.error());
+      return tl::unexpected(Statistic::compiler_produced_no_output);
+    }
+    LOG("SWIG output file: {}", path);
+    outputs.push_back({util::pstr(path).str(), std::move(*content)});
+  }
+  return core::result::serialize_swig_outputs(outputs);
+}
+
 // Run the real compiler and put the result in cache. Returns the result key.
 static tl::expected<Hash::Digest, Failure>
 to_cache(Context& ctx,
@@ -1347,10 +1445,31 @@ to_cache(Context& ctx,
     }
   }
 
+  // SWIG writes the list of all files it generates to the file named by the
+  // CCACHE_OUTFILES environment variable.
+  std::optional<fs::path> swig_outfiles;
+  if (ctx.config.compiler_type() == CompilerType::swig) {
+    if (getenv("CCACHE_OUTFILES")) {
+      LOG("Unsupported environment variable: {}", "CCACHE_OUTFILES");
+      return tl::unexpected(Statistic::unsupported_environment_variable);
+    }
+    auto tmp_file =
+      util::value_or_throw<core::Fatal>(util::TemporaryFile::create(
+        FMT("{}/swig_outfiles", ctx.config.temporary_dir())));
+    tmp_file.fd.close();
+    ctx.register_pending_tmp_file(tmp_file.path);
+    swig_outfiles = tmp_file.path;
+    util::setenv("CCACHE_OUTFILES", util::pstr(*swig_outfiles).str());
+  }
+
   LOG("Running real compiler");
 
   tl::expected<DoExecuteResult, Failure> result;
   result = do_execute(ctx, args);
+
+  if (swig_outfiles) {
+    util::unsetenv("CCACHE_OUTFILES");
+  }
 
   if (!result) {
     return tl::unexpected(result.error());
@@ -1435,8 +1554,16 @@ to_cache(Context& ctx,
     }
   }
 
-  if (!write_result(
-        ctx, *result_key, result->stdout_data, result->stderr_data)) {
+  util::Bytes swig_outputs_data;
+  if (swig_outfiles) {
+    TRY_ASSIGN(swig_outputs_data, read_swig_outputs(ctx, *swig_outfiles));
+  }
+
+  if (!write_result(ctx,
+                    *result_key,
+                    result->stdout_data,
+                    result->stderr_data,
+                    swig_outputs_data)) {
     return tl::unexpected(Statistic::compiler_produced_no_output);
   }
 
@@ -1501,7 +1628,8 @@ get_result_key_from_cpp(Context& ctx, const util::Args& args, Hash& hash)
   } else {
     util::Args cpp_args = args;
 
-    if (ctx.config.keep_comments_cpp()) {
+    if (ctx.config.keep_comments_cpp()
+        && ctx.config.compiler_type() != CompilerType::swig) {
       cpp_args.push_back("-C");
     }
 
@@ -1788,6 +1916,15 @@ hash_common_info(const Context& ctx, const util::Args& args, Hash& hash)
     if (value) {
       hash.hash_delimiter(name);
       hash.hash(value);
+    }
+  }
+  if (ctx.config.compiler_type() == CompilerType::swig) {
+    for (const char* name : {"SWIG_LIB", "SWIG_FEATURES"}) {
+      const char* value = getenv(name);
+      if (value) {
+        hash.hash_delimiter(name);
+        hash.hash(value);
+      }
     }
   }
 

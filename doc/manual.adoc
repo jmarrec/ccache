@@ -707,6 +707,10 @@ _<<Using ccache with other compiler wrappers>>_.
     NVCC (CUDA) compiler.
 *qcc*::
     QCC (QNX) compiler.
+*swig*::
+    SWIG (Simplified Wrapper and Interface Generator). The input file must be
+    the last argument and *-o* must be given. All files SWIG generates, such as
+    the target language modules, are cached along with the *-o* file.
 *other*::
     Any compiler other than the known types.
 --
