@@ -23,8 +23,11 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <span>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -99,9 +102,33 @@ enum class FileType : UnderlyingFileTypeInt {
   // sarif output files produced by MSVC /experimental:log or GCC
   // -fdiagnostics-{add,set}-output=sarif:file=...
   sarif = 14,
+
+  // Additional output files written by SWIG besides the -o file (e.g. a .py
+  // module or one .cs file per class), as reported via the CCACHE_OUTFILES
+  // protocol. Their paths can't be derived from the command line and there can
+  // be more of them than entries in a result, so all of them are stored in one
+  // entry; see serialize_swig_outputs().
+  swig_outputs = 15,
 };
 
 const char* file_type_to_string(FileType type);
+
+// Data format of a FileType::swig_outputs entry: for each file, its path
+// (relative to the current working directory or absolute), a NUL byte, the
+// content size as a little-endian uint64_t and the content.
+struct SwigOutput
+{
+  std::string path;
+  util::Bytes content;
+};
+util::Bytes serialize_swig_outputs(const std::vector<SwigOutput>& outputs);
+
+// Call `visitor` for each file in a FileType::swig_outputs entry. Throws
+// core::Error if the data is malformed.
+void visit_swig_outputs(
+  std::span<const uint8_t> data,
+  const std::function<void(std::string_view path,
+                           std::span<const uint8_t> content)>& visitor);
 
 std::filesystem::path gcno_file_in_mangled_form(const Context& ctx);
 std::filesystem::path gcno_file_in_unmangled_form(const Context& ctx);
