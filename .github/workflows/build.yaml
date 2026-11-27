@@ -94,6 +94,7 @@ jobs:
             python3
             redis-server
             redis-tools
+            swig
           )
           # Install ld.gold (binutils) and ld.lld (lld) on different runs.
           if [ "${{ matrix.os }}" = "ubuntu-22.04" ]; then
@@ -140,7 +141,7 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 \
-            brew install hiredis redis
+            brew install hiredis redis swig
 
           if [ "${{ matrix.compiler }}" = "gcc" ]; then
             brew install gcc@${{ matrix.version }}
@@ -243,6 +244,7 @@ jobs:
             ninja:p
             hiredis:p
             lld:p
+            swig:p
             ${{matrix.compiler}}:p
 
       - name: Set up environment
